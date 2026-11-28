@@ -1,8 +1,8 @@
 use crate::custom_event::RuffleEvent;
 use objc2::runtime::{AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, ffi, rc::autoreleasepool, sel};
-use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSArray, NSURL};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_foundation::{NSArray, NSPoint, NSURL};
 use ruffle_frontend_utils::content::ContentDescriptor;
 use std::cell::RefCell;
 use std::ffi::{CStr, OsStr};
@@ -63,7 +63,7 @@ pub fn take_startup_document(event_loop: EventLoopProxy<RuffleEvent>) -> Option<
 extern "C" fn open_urls(
     _delegate: &AnyObject,
     _selector: Sel,
-    _application: &NSApplication,
+    application: &NSApplication,
     urls: &NSArray<NSURL>,
 ) {
     // The desktop player has one window. Use the first supported file in the request.
@@ -83,11 +83,32 @@ extern "C" fn open_urls(
         return;
     };
 
-    OPEN_DOCUMENTS.with_borrow_mut(|documents| {
+    let queued = OPEN_DOCUMENTS.with_borrow_mut(|documents| {
         if let Some(event_loop) = &documents.event_loop {
-            let _ = event_loop.send_event(RuffleEvent::OpenDocument(content));
+            tracing::debug!("Received macOS document request for {}", content.url);
+            event_loop
+                .send_event(RuffleEvent::OpenDocument(content))
+                .is_ok()
         } else {
             documents.startup_document = Some(content);
+            false
         }
     });
+    if queued {
+        // The proxy wakes the CFRunLoop. Posting an event also wakes AppKit's
+        // event wait when it received the document through an Apple event.
+        if let Some(wake) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        ) {
+            application.postEvent_atStart(&wake, false);
+        }
+    }
 }

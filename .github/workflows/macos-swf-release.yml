@@ -76,6 +76,7 @@ jobs:
           name: macos-arm64-${{ matrix.cpu }}
           path: ${{ env.PACKAGE }}
           compression-level: 0
+          overwrite: true
           if-no-files-found: error
 
       - name: Test opening SWF files through Launch Services
@@ -85,6 +86,7 @@ jobs:
           cold="$RUNNER_TEMP/Cold start 中文.swf"
           warm="$RUNNER_TEMP/Already running.SWF"
           log="$RUNNER_TEMP/ruffle-smoke.log"
+          err_log="$RUNNER_TEMP/ruffle-smoke-errors.log"
           cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$cold"
           cp tests/tests/swfs/avm2/trace/test.swf "$warm"
           touch "$log"
@@ -95,10 +97,10 @@ jobs:
               fi
               sleep 1
             done
-            cat "$log"
+            cat "$log" "$err_log"
             return 1
           }
-          open --stdout "$log" --stderr "$log" -a "$app" "$cold"
+          open --stdout "$log" --stderr "$err_log" -a "$app" "$cold"
           wait_for_trace 'Hello World!'
           open -a "$app" "$warm"
           wait_for_trace 'trace with multiple params'
