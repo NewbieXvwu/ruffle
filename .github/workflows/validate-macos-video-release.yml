@@ -1,0 +1,108 @@
+name: Validate and release the VideoToolbox build
+
+on:
+  push:
+    branches: [macos-swf-retest]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  BUILD_RUN: "46151430068"
+  BUILD_COMMIT: "9846764fdf1abce71ec30e84ca575e088fa8caf9"
+  RELEASE_TAG: macos-swf-4
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_COMMIT }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: "15266296313"
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD_RUN }}
+          path: packages
+      - name: Test the packaged player
+        run: |
+          ditto -x -k packages/ruffle-macos-arm64-apple-m1.zip "$RUNNER_TEMP"
+          app="$RUNNER_TEMP/Ruffle.app"
+          cold="$RUNNER_TEMP/Cold start 中文.swf"
+          warm="$RUNNER_TEMP/Already running.SWF"
+          stdout="$RUNNER_TEMP/ruffle-stdout.log"
+          stderr="$RUNNER_TEMP/ruffle-stderr.log"
+          cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$cold"
+          cp tests/tests/swfs/avm2/trace/test.swf "$warm"
+          trap 'cat "$stdout" "$stderr" "$video_log" "$server_log" 2>/dev/null || true' ERR
+
+          wait_for_trace() {
+            for ((attempt=0; attempt<$3; attempt++)); do
+              if grep -aFq "$1" "$2" 2>/dev/null; then
+                return
+              fi
+              sleep 1
+            done
+            return 1
+          }
+
+          open --stdout "$stdout" --stderr "$stderr" -a "$app" "$cold"
+          wait_for_trace 'Hello World!' "$stdout" 30
+          sleep 2
+          opened=false
+          for attempt in 1 2 3; do
+            open -a "$app" "$warm"
+            if wait_for_trace 'trace with multiple params' "$stdout" 10; then
+              opened=true
+              break
+            fi
+          done
+          "$opened"
+
+          video_log="$RUNNER_TEMP/ruffle-video.log"
+          server_log="$RUNNER_TEMP/ruffle-video-server.log"
+          video_dir=tests/tests/swfs/visual/video/h264
+          python3 -m http.server 18765 --bind 127.0.0.1 --directory "$video_dir" >"$server_log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for attempt in {1..10}; do
+            if curl -fsS http://127.0.0.1:18765/test.swf -o /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          open -n --stdout "$video_log" --stderr "$RUNNER_TEMP/video-stderr.log" -a "$app" \
+            --args http://127.0.0.1:18765/test.swf
+          wait_for_trace 'Using VideoToolbox hardware decoding for H.264' "$video_log" 30
+          grep -aF 'Using VideoToolbox hardware decoding for H.264' "$video_log"
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: "15266296313,15265799994"
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD_RUN }}
+          merge-multiple: true
+          path: packages
+      - name: Publish the verified packages
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" packages/*.zip --clobber
+          else
+            gh release create "$RELEASE_TAG" packages/*.zip --target "$BUILD_COMMIT" \
+              --title "Ruffle macOS VideoToolbox H.264 release" \
+              --notes "VideoToolbox hardware decoding for H.264 with OpenH264 fallback, and native SWF file association. Choose apple-m5 for M5-series Macs or apple-m1 for general Apple Silicon. The app bundles are ad-hoc signed."
+          fi
