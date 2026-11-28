@@ -159,6 +159,8 @@ struct VideoToolbox {
     pixels: Vec<u8>,
 }
 
+type FrameOutput = Result<CFRetained<CVImageBuffer>, Error>;
+
 impl VideoToolbox {
     fn new(configuration: &AvcConfiguration<'_>, require_hardware: bool) -> Result<Self, Error> {
         let mut pointers: Vec<_> = configuration
@@ -232,7 +234,7 @@ impl VideoToolbox {
             return Err(Error::DecoderNoOutputFrame);
         }
         let sample = self.make_sample(data)?;
-        let mut output = Err(Error::DecoderNoOutputFrame);
+        let mut output: FrameOutput = Err(Error::DecoderNoOutputFrame);
 
         // SAFETY: With both asynchronous and temporal processing flags clear,
         // VideoToolbox calls decoded_frame before returning, so output stays valid.
@@ -310,10 +312,13 @@ unsafe extern "C-unwind" fn decoded_frame(
     _: CMTime,
     _: CMTime,
 ) {
+    let Some(output) = NonNull::new(output.cast::<FrameOutput>()) else {
+        return;
+    };
     // SAFETY: decode supplies a reference to the output slot. The pixel buffer is
     // borrowed from VideoToolbox, so retain it for use after this callback returns.
     unsafe {
-        *output.cast::<Result<CFRetained<CVImageBuffer>, Error>>() =
+        *output.as_ptr() =
             check_status("receiving the decoded H.264 frame", status).and_then(|()| {
                 let image = NonNull::new(image).ok_or(Error::DecoderNoOutputFrame)?;
                 Ok(CFRetained::retain(image))
@@ -458,6 +463,7 @@ mod tests {
                 VideoPacket::AvcSequenceHeader(data) => {
                     let configuration = AvcConfiguration::parse(data).expect("AVC configuration");
                     decoder = Some(VideoToolbox::new(&configuration, hardware).expect("decoder"));
+                    eprintln!("VideoToolbox H.264 session created");
                 }
                 VideoPacket::AvcNalu { data, .. } => {
                     match decoder.as_mut().expect("configured decoder").decode(data) {
@@ -475,5 +481,6 @@ mod tests {
             }
         }
         assert!(frames > 1, "expected a sequence of decoded frames");
+        eprintln!("VideoToolbox decoded {frames} frames from the H.264 fixture");
     }
 }
