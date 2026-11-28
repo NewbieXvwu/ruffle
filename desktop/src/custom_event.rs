@@ -25,6 +25,10 @@ pub enum RuffleEvent {
     /// The user requested to open a movie.
     Open(ContentDescriptor, Box<LaunchOptions>),
 
+    /// macOS asked the running app to open a document.
+    #[cfg(target_os = "macos")]
+    OpenDocument(ContentDescriptor),
+
     /// The user requested to close the current SWF.
     CloseFile,
 

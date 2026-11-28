@@ -1,0 +1,122 @@
+name: macOS SWF association release
+
+on:
+  push:
+    branches: [macos-swf-file-association]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'NewbieXvwu/ruffle'
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [apple-m1, apple-m5]
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CFG_RELEASE_CHANNEL: macos-swf
+      PACKAGE: ruffle-macos-arm64-${{ matrix.cpu }}.zip
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-apple-darwin
+
+      - name: Build Ruffle
+        env:
+          CPU: ${{ matrix.cpu }}
+        run: |
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C target-cpu=$CPU"
+          rustc --print target-cpus --target aarch64-apple-darwin |
+            awk -v cpu="$CPU" '$1 == cpu { found = 1 } END { exit !found }'
+          if xcrun clang -mcpu="$CPU" -x c -fsyntax-only /dev/null; then
+            export CFLAGS_aarch64_apple_darwin="-mcpu=$CPU"
+            export CXXFLAGS_aarch64_apple_darwin="-mcpu=$CPU"
+          fi
+          cargo build --locked --package ruffle_desktop --profile dist \
+            --target aarch64-apple-darwin --features sandbox,jpegxr,fontconfig-dlopen
+
+      - name: Package Ruffle.app
+        run: |
+          app="$RUNNER_TEMP/Ruffle.app"
+          cp -R desktop/packages/macOS "$app"
+          mkdir -p "$app/Contents"/{MacOS,Resources}
+          install -m 755 target/aarch64-apple-darwin/dist/ruffle_desktop "$app/Contents/MacOS/ruffle"
+          xcrun actool --compile "$app/Contents/Resources" desktop/assets/Assets.xcassets \
+            --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --platform macosx --include-all-app-icons
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          plutil -insert CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+          plutil -insert CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$app/Contents/Info.plist"
+          plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - --entitlements desktop/assets/macOSEntitlements.plist "$app"
+          ditto -c -k --keepParent "$app" "$PACKAGE"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-${{ matrix.cpu }}
+          path: ${{ env.PACKAGE }}
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Test opening SWF files through Launch Services
+        if: matrix.cpu == 'apple-m1'
+        run: |
+          app="$RUNNER_TEMP/Ruffle.app"
+          cold="$RUNNER_TEMP/Cold start 中文.swf"
+          warm="$RUNNER_TEMP/Already running.SWF"
+          log="$RUNNER_TEMP/ruffle-smoke.log"
+          cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$cold"
+          cp tests/tests/swfs/avm2/trace/test.swf "$warm"
+          touch "$log"
+          wait_for_trace() {
+            for ((attempt=0; attempt<30; attempt++)); do
+              if grep -qF "$1" "$log"; then
+                return
+              fi
+              sleep 1
+            done
+            cat "$log"
+            return 1
+          }
+          open --stdout "$log" --stderr "$log" -a "$app" "$cold"
+          wait_for_trace 'Hello World!'
+          open -a "$app" "$warm"
+          wait_for_trace 'trace with multiple params'
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: macos-arm64-*
+          merge-multiple: true
+          path: packages
+
+      - name: Publish the GitHub release
+        run: |
+          tag="macos-swf-$GITHUB_RUN_NUMBER"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" packages/*.zip --clobber
+          else
+            gh release create "$tag" packages/*.zip --target "$GITHUB_SHA" \
+              --title "Ruffle macOS SWF file association ($GITHUB_RUN_NUMBER)" \
+              --notes "Native SWF file association. Choose apple-m5 for M5-series Macs or apple-m1 for general Apple Silicon. The app bundles are ad-hoc signed."
+          fi

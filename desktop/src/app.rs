@@ -456,6 +456,9 @@ impl App {
     pub fn new(preferences: GlobalPreferences) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
         let event_loop = EventLoop::with_user_event().build()?;
 
+        #[cfg(target_os = "macos")]
+        crate::macos::install_open_document_handler();
+
         let mut font_database = fontdb::Database::default();
         font_database.load_system_fonts();
 
@@ -486,7 +489,20 @@ impl ApplicationHandler<RuffleEvent> for App {
         enter_runtime!(self);
 
         if cause == StartCause::Init {
-            let movie_url = self.preferences.cli.movie_url.clone();
+            let startup_content =
+                self.preferences
+                    .cli
+                    .movie_url
+                    .clone()
+                    .map(|url| ContentDescriptor {
+                        url,
+                        root_content_path: None,
+                    });
+            #[cfg(target_os = "macos")]
+            let startup_content =
+                crate::macos::take_startup_document(self.event_loop_proxy.clone())
+                    .or(startup_content);
+
             let icon_bytes = include_bytes!("../assets/favicon-32.rgba");
             let icon =
                 Icon::from_rgba(icon_bytes.to_vec(), 32, 32).expect("App icon should be correct");
@@ -537,7 +553,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 event_loop_proxy.clone(),
                 preferences.clone(),
                 &font_database,
-                movie_url.clone(),
+                startup_content.as_ref().map(|content| content.url.clone()),
                 no_gui,
             )
             .expect("GUI controller should be created");
@@ -551,23 +567,12 @@ impl ApplicationHandler<RuffleEvent> for App {
                 gui.file_picker(),
             );
 
-            if let Some(movie_url) = &movie_url {
-                gui.create_movie(
-                    &mut player,
-                    LaunchOptions::from(&preferences),
-                    ContentDescriptor {
-                        url: movie_url.clone(),
-                        root_content_path: None,
-                    },
-                );
-            } else {
-                gui.show_open_dialog();
-            }
-
             let mut loaded = LoadingState::Loading;
 
-            if movie_url.is_none() {
-                // No SWF provided on command line; show window with dummy movie immediately.
+            if let Some(content) = startup_content {
+                gui.create_movie(&mut player, LaunchOptions::from(&preferences), content);
+            } else {
+                gui.show_open_dialog();
                 window.set_visible(true);
                 loaded = LoadingState::Loaded;
             }
@@ -639,6 +644,15 @@ impl ApplicationHandler<RuffleEvent> for App {
                 main_window
                     .gui
                     .create_movie(&mut main_window.player, *options, desc);
+            }
+
+            #[cfg(target_os = "macos")]
+            (Some(main_window), RuffleEvent::OpenDocument(content)) => {
+                main_window.gui.create_movie(
+                    &mut main_window.player,
+                    LaunchOptions::from(&main_window.preferences),
+                    content,
+                );
             }
 
             (Some(main_window), RuffleEvent::OpenDialog(descriptor)) => {
