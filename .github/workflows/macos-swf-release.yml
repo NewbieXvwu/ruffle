@@ -87,12 +87,13 @@ jobs:
           warm="$RUNNER_TEMP/Already running.SWF"
           log="$RUNNER_TEMP/ruffle-smoke.log"
           err_log="$RUNNER_TEMP/ruffle-smoke-errors.log"
-          cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$cold"
-          cp tests/tests/swfs/avm2/trace/test.swf "$warm"
+          # The Gnash hello fixture sends fscommand:quit after its trace. Use it last.
+          cp tests/tests/swfs/avm2/trace/test.swf "$cold"
+          cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$warm"
           touch "$log"
           wait_for_trace() {
             for ((attempt=0; attempt<30; attempt++)); do
-              if grep -qF "$1" "$log"; then
+              if grep -aFq "$1" "$log"; then
                 return
               fi
               sleep 1
@@ -101,9 +102,9 @@ jobs:
             return 1
           }
           open --stdout "$log" --stderr "$err_log" -a "$app" "$cold"
-          wait_for_trace 'Hello World!'
-          open -a "$app" "$warm"
           wait_for_trace 'trace with multiple params'
+          open -a "$app" "$warm"
+          wait_for_trace 'Hello World!'
 
   publish:
     needs: build
