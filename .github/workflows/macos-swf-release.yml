@@ -36,12 +36,14 @@ jobs:
         env:
           CPU: ${{ matrix.cpu }}
         run: |
-          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C target-cpu=$CPU"
-          rustc --print target-cpus --target aarch64-apple-darwin |
-            awk -v cpu="$CPU" '$1 == cpu { found = 1 } END { exit !found }'
-          if xcrun clang -mcpu="$CPU" -x c -fsyntax-only /dev/null; then
-            export CFLAGS_aarch64_apple_darwin="-mcpu=$CPU"
-            export CXXFLAGS_aarch64_apple_darwin="-mcpu=$CPU"
+          if [[ "$CPU" == apple-m5 ]]; then
+            rustc --print target-cpus --target aarch64-apple-darwin |
+              awk -v cpu="$CPU" '$1 == cpu { found = 1 } END { exit !found }'
+            export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C target-cpu=$CPU"
+            if xcrun clang -mcpu="$CPU" -x c -fsyntax-only /dev/null; then
+              export CFLAGS_aarch64_apple_darwin="-mcpu=$CPU"
+              export CXXFLAGS_aarch64_apple_darwin="-mcpu=$CPU"
+            fi
           fi
           cargo build --locked --package ruffle_desktop --profile dist \
             --target aarch64-apple-darwin --features sandbox,jpegxr,fontconfig-dlopen
