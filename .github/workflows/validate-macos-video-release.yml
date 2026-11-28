@@ -70,8 +70,9 @@ jobs:
           warm="$RUNNER_TEMP/Already running.SWF"
           out="$RUNNER_TEMP/document-player.log"
           err="$RUNNER_TEMP/document-stderr.log"
-          cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$cold"
-          cp tests/tests/swfs/avm2/trace/test.swf "$warm"
+          # The Gnash hello fixture sends fscommand:quit after its trace. Use it last.
+          cp tests/tests/swfs/avm2/trace/test.swf "$cold"
+          cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$warm"
           # Terminate only the player launched by the preceding video test.
           pkill -x ruffle || true
           sleep 2
@@ -84,10 +85,10 @@ jobs:
             done
             return 1
           }
-          wait_trace 'Hello World!'
+          wait_trace 'trace with multiple params'
           ps -A -o pid,comm | grep -F Ruffle.app || true
           /usr/bin/open -a "$app" "$warm"
-          if ! wait_trace 'trace with multiple params'; then
+          if ! wait_trace 'Hello World!'; then
             cat "$out" "$err"
             ps -A -o pid,comm | grep -F Ruffle.app || true
             for p in $(pgrep -x ruffle); do
