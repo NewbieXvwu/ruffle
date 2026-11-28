@@ -8,7 +8,13 @@
 mod openh264_sys;
 
 #[cfg(feature = "openh264")]
+mod avc;
+
+#[cfg(feature = "openh264")]
 pub mod openh264;
+
+#[cfg(all(feature = "openh264", target_os = "macos"))]
+pub(crate) mod video_toolbox;
 
 #[cfg(feature = "webcodecs")]
 pub mod webcodecs;

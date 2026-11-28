@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 
+use super::avc::{AvcConfiguration, frame_dependency, take_nalu};
 use crate::decoder::VideoDecoder;
 use crate::decoder::openh264_sys::{self, ISVCDecoder, OpenH264, videoFormatI420};
 
@@ -199,7 +200,7 @@ impl OpenH264Codec {
 /// H264 video decoder.
 pub struct H264Decoder {
     /// How many bytes are used to store the length of the NALU (1, 2, 3, or 4).
-    length_size: u8,
+    length_size: usize,
 
     openh264: Rc<OpenH264>,
     decoder: *mut ISVCDecoder,
@@ -214,25 +215,36 @@ struct OpenH264Data {
 }
 
 impl H264Decoder {
-    pub fn new(h264: &OpenH264Codec) -> Self {
+    pub fn new(h264: &OpenH264Codec) -> Result<Self, Error> {
         let openh264 = h264.openh264.clone();
         let mut decoder: *mut ISVCDecoder = ptr::null_mut();
         unsafe {
-            openh264.WelsCreateDecoder(&mut decoder);
+            let status = openh264.WelsCreateDecoder(&mut decoder);
+            if status != 0 || decoder.is_null() {
+                return Err(Error::DecoderError(
+                    format!("Could not create the OpenH264 decoder (status {status})").into(),
+                ));
+            }
 
             let decoder_vtbl = (*decoder).as_ref().unwrap();
 
             let mut dec_param: openh264_sys::SDecodingParam = std::mem::zeroed();
             dec_param.sVideoProperty.eVideoBsType = openh264_sys::VIDEO_BITSTREAM_AVC;
 
-            (decoder_vtbl.Initialize.unwrap())(decoder, &dec_param);
+            let status = (decoder_vtbl.Initialize.unwrap())(decoder, &dec_param);
+            if status != 0 {
+                openh264.WelsDestroyDecoder(decoder);
+                return Err(Error::DecoderError(
+                    format!("Could not initialize the OpenH264 decoder (status {status})").into(),
+                ));
+            }
 
-            Self {
+            Ok(Self {
                 length_size: 0,
                 openh264,
                 decoder,
                 scratch: Vec::new(),
-            }
+            })
         }
     }
 }
@@ -249,80 +261,34 @@ impl Drop for H264Decoder {
 }
 
 impl VideoDecoder for H264Decoder {
-    /// `configuration_data` should hold "AVCC (MP4) format" decoder configuration, including PPS and SPS.
-    /// Make sure it has any start code emulation prevention "three bytes" removed.
     fn configure_decoder(&mut self, configuration_data: &[u8]) -> Result<(), Error> {
+        let configuration = AvcConfiguration::parse(configuration_data)?;
+        self.length_size = configuration.length_size;
+
+        // OpenH264 takes Annex B data. Convert the AVCC parameter sets to start-coded NAL units.
+        self.scratch.clear();
+        for nalu in configuration.parameter_sets {
+            self.scratch.extend_from_slice(&[0, 0, 0, 1]);
+            self.scratch.extend_from_slice(nalu);
+        }
+
         unsafe {
-            assert_eq!(configuration_data[0], 1, "Invalid configuration version");
-            // configuration_data[0]: configuration version, always 1
-            // configuration_data[1]: profile
-            // configuration_data[2]: compatibility
-            // configuration_data[3]: level
-            // configuration_data[4]: 6 reserved bits | NALU length size - 1
-            // configuration_data[5]: 3 reserved bits | number of SPSs
-
-            self.length_size = (configuration_data[4] & 0b0000_0011) + 1;
-
             let decoder_vtbl = (*self.decoder).as_ref().unwrap();
-
-            //input: encoded bitstream start position; should include start code prefix
-            self.scratch.clear();
-            let buffer: &mut Vec<c_uchar> = &mut self.scratch;
-
-            // Converting from AVCC to Annex B (stream-like) format,
-            // putting the PPS and SPS into a NALU.
-
-            let num_sps = configuration_data[5] as usize & 0b0001_1111;
-            assert_eq!(num_sps, 1, "More than one SPS is not supported");
-
-            buffer.extend_from_slice(&[0, 0, 0, 1]);
-
-            let sps_length = configuration_data[6] as usize * 256 + configuration_data[7] as usize;
-
-            for i in 0..sps_length {
-                buffer.push(configuration_data[8 + i]);
-            }
-
-            let num_pps = configuration_data[8 + sps_length] as usize;
-            assert_eq!(num_pps, 1, "More than one PPS is not supported");
-
-            buffer.extend_from_slice(&[0, 0, 0, 1]);
-
-            let pps_length = configuration_data[8 + sps_length + 1] as usize * 256
-                + configuration_data[8 + sps_length + 2] as usize;
-
-            for i in 0..pps_length {
-                buffer.push(configuration_data[8 + sps_length + 3 + i]);
-            }
-
-            //output: [0~2] for Y,U,V buffer
             let mut output = [ptr::null_mut() as *mut c_uchar; 3];
             let mut dest_buf_info: openh264_sys::SBufferInfo = std::mem::zeroed();
-
-            let _ret = decoder_vtbl.DecodeFrameNoDelay.unwrap()(
+            (decoder_vtbl.DecodeFrameNoDelay.unwrap())(
                 self.decoder,
-                buffer.as_mut_ptr(),
-                buffer.len() as c_int,
+                self.scratch.as_mut_ptr(),
+                self.scratch.len() as c_int,
                 output.as_mut_ptr(),
-                &mut dest_buf_info as *mut openh264_sys::SBufferInfo,
+                &mut dest_buf_info,
             );
         }
         Ok(())
     }
 
     fn preload_frame(&mut self, encoded_frame: EncodedFrame<'_>) -> Result<FrameDependency, Error> {
-        assert!(self.length_size > 0, "Decoder not configured");
-
-        let nal_unit_type = encoded_frame.data[self.length_size as usize] & 0b0001_1111;
-
-        // 3.62 instantaneous decoding refresh (IDR) picture:
-        // After the decoding of an IDR picture all following coded pictures in decoding order can
-        // be decoded without inter prediction from any picture decoded prior to the IDR picture.
-        if nal_unit_type == openh264_sys::NAL_SLICE_IDR as u8 {
-            Ok(FrameDependency::None)
-        } else {
-            Ok(FrameDependency::Past)
-        }
+        frame_dependency(encoded_frame.data, self.length_size)
     }
 
     fn decode_frame_dyn(
@@ -330,7 +296,9 @@ impl VideoDecoder for H264Decoder {
         encoded_frame: EncodedFrame<'_>,
         callback: &mut dyn FnMut(DecodedFrame<'_>),
     ) -> Result<(), Error> {
-        assert!(self.length_size > 0, "Decoder not configured");
+        if self.length_size == 0 {
+            return Err(Error::DecoderError("AVC decoder is not configured".into()));
+        }
         unsafe {
             let decoder_vtbl = (*self.decoder).as_ref().unwrap();
 
@@ -343,17 +311,13 @@ impl VideoDecoder for H264Decoder {
             // welcome here.
             buffer.reserve(encoded_frame.data.len());
 
-            let mut i = 0;
-            while i < encoded_frame.data.len() {
-                let mut length = 0;
-                for j in 0..self.length_size {
-                    length = (length << 8) | encoded_frame.data[i + j as usize] as usize;
-                }
-                i += self.length_size as usize;
+            let mut data = encoded_frame.data;
+            while !data.is_empty() {
                 buffer.extend_from_slice(&[0, 0, 1]);
-                buffer.extend_from_slice(&encoded_frame.data[i..i + length]);
-                i += length;
+                buffer.extend_from_slice(take_nalu(&mut data, self.length_size)?);
             }
+            let buffer_len =
+                c_int::try_from(buffer.len()).map_err(|err| Error::DecoderError(err.into()))?;
 
             // output: [0~2] for Y,U,V buffer
             let mut output = [ptr::null_mut() as *mut c_uchar; 3];
@@ -362,7 +326,7 @@ impl VideoDecoder for H264Decoder {
             let ret = decoder_vtbl.DecodeFrameNoDelay.unwrap()(
                 self.decoder,
                 buffer.as_mut_ptr(),
-                buffer.len() as c_int,
+                buffer_len,
                 output.as_mut_ptr(),
                 &mut dest_buf_info as *mut openh264_sys::SBufferInfo,
             );

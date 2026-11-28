@@ -243,6 +243,22 @@ impl ActivePlayer {
             ),
         );
 
+        #[cfg(all(feature = "external_video", target_os = "macos"))]
+        {
+            use ruffle_video_external::{
+                backend::ExternalVideoBackend, decoder::openh264::OpenH264Codec,
+            };
+            let fallback = preferences.openh264_enabled().then(|| {
+                let directory = opt.cache_directory.join("video");
+                move || {
+                    tokio::task::block_in_place(|| OpenH264Codec::load(&directory))
+                        .map_err(|err| err.to_string())
+                }
+            });
+            builder = builder.with_video(ExternalVideoBackend::new_with_video_toolbox(fallback));
+        }
+
+        #[cfg(not(all(feature = "external_video", target_os = "macos")))]
         if cfg!(feature = "external_video") && preferences.openh264_enabled() {
             #[cfg(feature = "external_video")]
             {

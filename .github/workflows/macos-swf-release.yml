@@ -32,6 +32,12 @@ jobs:
           toolchain: "1.100.1"
           targets: aarch64-apple-darwin
 
+      - name: Test VideoToolbox H.264 decoding
+        if: matrix.cpu == 'apple-m1'
+        run: |
+          cargo test --locked --package ruffle_video_external --features openh264 \
+            --target aarch64-apple-darwin -- --nocapture
+
       - name: Build Ruffle
         env:
           CPU: ${{ matrix.cpu }}
@@ -120,5 +126,5 @@ jobs:
           else
             gh release create "$tag" packages/*.zip --target "$GITHUB_SHA" \
               --title "Ruffle macOS SWF file association ($GITHUB_RUN_NUMBER)" \
-              --notes "Native SWF file association. Choose apple-m5 for M5-series Macs or apple-m1 for general Apple Silicon. The app bundles are ad-hoc signed."
+              --notes "Native SWF file association and VideoToolbox hardware decoding for H.264, with OpenH264 fallback. Choose apple-m5 for M5-series Macs or apple-m1 for general Apple Silicon. The app bundles are ad-hoc signed."
           fi

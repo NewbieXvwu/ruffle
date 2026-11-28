@@ -42,6 +42,15 @@ features = [
     "VideoDecoderConfig", "VideoDecoderInit", "VideoFrame", "VideoPixelFormat",
 ]
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFNumber", "CFString"], optional = true }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"], optional = true }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"], optional = true }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "objc2-core-media", "objc2-core-video"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+flv-rs = { path = "../../flv" }
+
 [features]
-openh264 = ["libloading", "reqwest", "hex", "bzip2", "tempfile", "sha2"]
+openh264 = ["libloading", "reqwest", "hex", "bzip2", "tempfile", "sha2", "dep:objc2-core-foundation", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-video-toolbox"]
 webcodecs = ["web-sys", "js-sys", "wasm-bindgen", "tracing-subscriber", "tracing-wasm"]

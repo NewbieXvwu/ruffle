@@ -1,9 +1,13 @@
 use crate::decoder::VideoDecoder;
 #[cfg(feature = "openh264")]
 use crate::decoder::openh264::OpenH264Codec;
+#[cfg(all(feature = "openh264", target_os = "macos"))]
+use crate::decoder::video_toolbox::{MacH264Decoder, OpenH264Fallback};
+#[cfg(all(feature = "openh264", target_os = "macos"))]
+use std::rc::Rc;
 
 use ruffle_render::backend::RenderBackend;
-use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, PixelRegion};
+use ruffle_render::bitmap::{BitmapInfo, PixelRegion};
 use ruffle_video::VideoStreamHandle;
 use ruffle_video::backend::VideoBackend;
 use ruffle_video::error::Error;
@@ -35,10 +39,17 @@ pub struct ExternalVideoBackend {
     streams: SlotMap<VideoStreamHandle, ProxyOrStream>,
     #[cfg(feature = "openh264")]
     openh264_codec: Option<OpenH264Codec>,
+    #[cfg(all(feature = "openh264", target_os = "macos"))]
+    video_toolbox: Option<VideoToolboxBackend>,
     // Needed for the callbacks in the `webcodecs` backend.
     #[cfg(feature = "webcodecs")]
     log_subscriber: Option<LogSubscriberArc>,
     software: SoftwareVideoBackend,
+}
+
+#[cfg(all(feature = "openh264", target_os = "macos"))]
+struct VideoToolboxBackend {
+    fallback: Option<Rc<OpenH264Fallback>>,
 }
 
 impl Default for ExternalVideoBackend {
@@ -49,9 +60,14 @@ impl Default for ExternalVideoBackend {
 
 impl ExternalVideoBackend {
     fn make_decoder(&self) -> Result<Box<dyn VideoDecoder>, Error> {
+        #[cfg(all(feature = "openh264", target_os = "macos"))]
+        if let Some(backend) = &self.video_toolbox {
+            return Ok(Box::new(MacH264Decoder::new(backend.fallback.clone())));
+        }
+
         #[cfg(feature = "openh264")]
         if let Some(h264_codec) = self.openh264_codec.as_ref() {
-            let decoder = Box::new(crate::decoder::openh264::H264Decoder::new(h264_codec));
+            let decoder = Box::new(crate::decoder::openh264::H264Decoder::new(h264_codec)?);
             return Ok(decoder);
         }
 
@@ -69,12 +85,14 @@ impl ExternalVideoBackend {
         Err(Error::DecoderError("No H.264 decoder available".into()))
     }
 
-    // Neither the `openh264` nor the `webcodecs` backend will be available.
+    // Only the wrapped software backend will be available.
     pub fn new() -> Self {
         Self {
             streams: SlotMap::with_key(),
             #[cfg(feature = "openh264")]
             openh264_codec: None,
+            #[cfg(all(feature = "openh264", target_os = "macos"))]
+            video_toolbox: None,
             #[cfg(feature = "webcodecs")]
             log_subscriber: None,
             software: SoftwareVideoBackend::new(),
@@ -84,22 +102,28 @@ impl ExternalVideoBackend {
     #[cfg(feature = "openh264")]
     pub fn new_with_openh264(openh264_codec: OpenH264Codec) -> Self {
         Self {
-            streams: SlotMap::with_key(),
             openh264_codec: Some(openh264_codec),
-            #[cfg(feature = "webcodecs")]
-            log_subscriber: None,
-            software: SoftwareVideoBackend::new(),
+            ..Self::new()
+        }
+    }
+
+    #[cfg(all(feature = "openh264", target_os = "macos"))]
+    pub fn new_with_video_toolbox(
+        fallback: Option<impl Fn() -> Result<OpenH264Codec, String> + 'static>,
+    ) -> Self {
+        Self {
+            video_toolbox: Some(VideoToolboxBackend {
+                fallback: fallback.map(|load| Rc::new(OpenH264Fallback::new(load))),
+            }),
+            ..Self::new()
         }
     }
 
     #[cfg(feature = "webcodecs")]
     pub fn new_with_webcodecs(log_subscriber: LogSubscriberArc) -> Self {
         Self {
-            streams: SlotMap::with_key(),
-            #[cfg(feature = "openh264")]
-            openh264_codec: None,
             log_subscriber: Some(log_subscriber),
-            software: SoftwareVideoBackend::new(),
+            ..Self::new()
         }
     }
 }
@@ -184,23 +208,25 @@ impl VideoBackend for ExternalVideoBackend {
                 let width = frame.width();
                 let height = frame.height();
 
-                let handle = if let Some(bitmap) = stream.bitmap.clone() {
+                let handle = if let Some(bitmap) = &stream.bitmap
+                    && (bitmap.width, bitmap.height) == (width, height)
+                {
                     renderer.update_texture(
-                        &bitmap,
+                        &bitmap.handle,
                         frame,
                         PixelRegion::for_whole_size(width, height),
                     )?;
-                    bitmap
+                    bitmap.handle.clone()
                 } else {
                     renderer.register_bitmap(frame)?
                 };
-                stream.bitmap = Some(handle.clone());
-
-                Ok(BitmapInfo {
+                let bitmap = BitmapInfo {
                     handle,
                     width,
                     height,
-                })
+                };
+                stream.bitmap = Some(bitmap.clone());
+                Ok(bitmap)
             }),
         }
     }
@@ -208,7 +234,7 @@ impl VideoBackend for ExternalVideoBackend {
 
 /// A single preloaded video stream.
 pub struct VideoStream {
-    bitmap: Option<BitmapHandle>,
+    bitmap: Option<BitmapInfo>,
     decoder: Box<dyn VideoDecoder>,
 }
 
