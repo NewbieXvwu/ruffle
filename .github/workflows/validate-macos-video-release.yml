@@ -9,9 +9,9 @@ permissions:
   contents: read
 
 env:
-  BUILD_RUN: "46151430068"
-  BUILD_COMMIT: "9846764fdf1abce71ec30e84ca575e088fa8caf9"
-  RELEASE_TAG: macos-swf-4
+  BUILD_RUN: "46152859977"
+  BUILD_COMMIT: "4b973e3465e6fc1e2997245c7d69e31ed0689fae"
+  RELEASE_TAG: macos-swf-5
 
 jobs:
   test:
@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          artifact-ids: "15266296313"
+          artifact-ids: "15266872461"
           github-token: ${{ github.token }}
           run-id: ${{ env.BUILD_RUN }}
           path: packages
@@ -62,3 +62,37 @@ jobs:
           fi
           grep -aF 'Using VideoToolbox hardware decoding for H.264' "$video_log"
 
+
+      - name: Validate document events in the installed bundle
+        run: |
+          app="$RUNNER_TEMP/Ruffle.app"
+          cold="$RUNNER_TEMP/Cold start 中文.swf"
+          warm="$RUNNER_TEMP/Already running.SWF"
+          out="$RUNNER_TEMP/document-player.log"
+          err="$RUNNER_TEMP/document-stderr.log"
+          cp tests/tests/swfs/from_gnash/misc-swfc.all/hello/test.swf "$cold"
+          cp tests/tests/swfs/avm2/trace/test.swf "$warm"
+          # Terminate only the player launched by the preceding video test.
+          pkill -x ruffle || true
+          sleep 2
+          launchctl setenv RUST_LOG 'info,ruffle_desktop::macos=debug'
+          /usr/bin/open -n --stdout "$out" --stderr "$err" -a "$app" "$cold"
+          wait_trace() {
+            for i in {1..60}; do
+              if grep -aFq "$1" "$out" 2>/dev/null; then return 0; fi
+              sleep 1
+            done
+            return 1
+          }
+          wait_trace 'Hello World!'
+          ps -A -o pid,comm | grep -F Ruffle.app || true
+          /usr/bin/open -a "$app" "$warm"
+          if ! wait_trace 'trace with multiple params'; then
+            cat "$out" "$err"
+            ps -A -o pid,comm | grep -F Ruffle.app || true
+            for p in $(pgrep -x ruffle); do
+              sample "$p" 1 -file "$RUNNER_TEMP/sample-$p.txt" || true
+              grep -A90 -m1 'Thread_' "$RUNNER_TEMP/sample-$p.txt" | head -90 || true
+            done
+            exit 1
+          fi
